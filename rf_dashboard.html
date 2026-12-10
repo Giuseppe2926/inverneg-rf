@@ -874,11 +874,11 @@ function cargarDatos(){
     var filtroFecha=encodeURIComponent("fields/TimestampEvento ge '"+desde+"'");
     var urlReg=urlLista(DB.listIds.registros)+
       '/items?$filter='+filtroFecha+
-      '&$expand=fields($select=Orden,Etapa,Evento,Operador,Sesi_x00f3_n,TimestampEvento,DuracionMin,N_x00fa_mero)'+
+      '&$expand=fields'+
       '&$top=500';
     var urlVar=urlLista(DB.listIds.varias)+
       '/items?$filter='+filtroFecha+
-      '&$expand=fields($select=Actividad,Evento,Operador,TimestampEvento,Duraci_x00f3_nMin)'+
+      '&$expand=fields'+
       '&$top=500';
 
     return Promise.all([cargarPaginas(urlReg),cargarPaginas(urlVar)]);
@@ -975,7 +975,7 @@ function parsearRegistros(items){
       etapa:(f.Etapa||'').trim().toUpperCase(),
       evento:(f.Evento||'').trim().toUpperCase(),
       operador:(f.Operador||'').trim().toUpperCase(),
-      sesion:f['Sesi_x00f3_n']||'',
+      sesion:f['Sesi_x00f3_n']||f['Sesión']||f['Sesion']||'',
       ts:ts,
       tsDate:d,
       durMin:parseFloat(f.DuracionMin)||0,
@@ -997,7 +997,7 @@ function parsearVarias(items){
       operador:(f.Operador||'').trim().toUpperCase(),
       ts:ts,
       tsDate:d,
-      durMin:parseFloat(f['Duraci_x00f3_nMin'])||0,
+      durMin:parseFloat(f['Duraci_x00f3_nMin']||f['DuracionMin']||f['DuraciónMin'])||0,
       fecha:ts.substring(0,10),
     };
   }).filter(Boolean);
