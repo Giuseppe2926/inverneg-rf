@@ -870,16 +870,10 @@ function cargarDatos(){
   mostrarLoading('Conectando con SharePoint...');
   descubrirListas().then(function(){
     mostrarLoading('Cargando registros de despacho...');
-    var desde=fechaHace30Dias();
-    var filtroFecha=encodeURIComponent("fields/TimestampEvento ge '"+desde+"'");
     var urlReg=urlLista(DB.listIds.registros)+
-      '/items?$filter='+filtroFecha+
-      '&$expand=fields'+
-      '&$top=500';
+      '/items?$expand=fields&$top=500';
     var urlVar=urlLista(DB.listIds.varias)+
-      '/items?$filter='+filtroFecha+
-      '&$expand=fields'+
-      '&$top=500';
+      '/items?$expand=fields&$top=500';
 
     return Promise.all([cargarPaginas(urlReg),cargarPaginas(urlVar)]);
   }).then(function(resultados){
