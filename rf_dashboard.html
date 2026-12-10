@@ -794,7 +794,7 @@ function ocultarLoading(){
 // ============================================================
 function graphGet(url){
   return getToken().then(function(tok){
-    return fetch(url,{headers:{Authorization:'Bearer '+tok}});
+    return fetch(url,{headers:{Authorization:'Bearer '+tok,'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'}});
   }).then(function(r){
     if(!r.ok) return r.json().then(function(e){throw new Error((e.error&&e.error.message)||'Error '+r.status);});
     return r.json();
@@ -810,7 +810,8 @@ function urlLista(listId){
 // ============================================================
 var DB={
   listIds:{},
-  registros:[],   // todos los registros cargados (30 días)
+  cols:{},
+  registros:[],  // todos los registros cargados (30 días)
   varias:[],      // todas las actividades varias (30 días)
   operadores:[],  // lista de operadores únicos detectada
 };
@@ -830,10 +831,10 @@ var DFilt={registros:[],varias:[]};
 // DESCUBRIR LISTAS
 // ============================================================
 function descubrirListas(){
-  var cacheKey='dash_listIds';
+  var cacheKey='dash_meta_v2';
   var cached=sessionStorage.getItem(cacheKey);
   if(cached){
-    try{ DB.listIds=JSON.parse(cached); console.log('ListIds desde cache'); return Promise.resolve(); }
+    try{ var m=JSON.parse(cached); DB.listIds=m.listIds; DB.cols=m.cols; console.log('Meta desde cache'); return Promise.resolve(); }
     catch(e){ sessionStorage.removeItem(cacheKey); }
   }
   var url='https://graph.microsoft.com/v1.0/sites/'+CFG.siteId+'/lists?$select=id,name,displayName';
@@ -843,9 +844,36 @@ function descubrirListas(){
       if(n===CFG.listas.registros) DB.listIds.registros=l.id;
       if(n===CFG.listas.varias)    DB.listIds.varias=l.id;
     });
-    sessionStorage.setItem(cacheKey,JSON.stringify(DB.listIds));
-    console.log('ListIds descubiertos');
+    if(!DB.listIds.registros||!DB.listIds.varias) throw new Error('No se encontraron las listas en el sitio');
+    // Mapa nombre visible -> nombre interno de columna (ej. Orden -> field_1)
+    return Promise.all(['registros','varias'].map(function(k){
+      return graphGet(urlLista(DB.listIds[k])+'/columns?$select=name,displayName&$top=200').then(function(d){
+        var map={};
+        (d.value||[]).forEach(function(c){
+          map[normCol(c.displayName)]=c.name;
+          map[normCol(c.name)]=c.name;
+        });
+        DB.cols[k]=map;
+      });
+    }));
+  }).then(function(){
+    sessionStorage.setItem(cacheKey,JSON.stringify({listIds:DB.listIds,cols:DB.cols}));
+    console.log('Meta descubierta',DB.cols);
   });
+}
+
+function normCol(s){
+  return (s||'').toString().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]/g,'');
+}
+// Lee un campo por nombre visible (o alias) resolviendo el nombre interno
+function fv(k,f,nombres){
+  var map=DB.cols[k]||{};
+  for(var i=0;i<nombres.length;i++){
+    var internal=map[normCol(nombres[i])];
+    if(internal!==undefined&&f[internal]!==undefined) return f[internal];
+    if(f[nombres[i]]!==undefined) return f[nombres[i]];
+  }
+  return undefined;
 }
 
 // ============================================================
@@ -870,12 +898,22 @@ function cargarDatos(){
   mostrarLoading('Conectando con SharePoint...');
   descubrirListas().then(function(){
     mostrarLoading('Cargando registros de despacho...');
-    var urlReg=urlLista(DB.listIds.registros)+
-      '/items?$expand=fields&$top=500';
-    var urlVar=urlLista(DB.listIds.varias)+
-      '/items?$expand=fields&$top=500';
-
-    return Promise.all([cargarPaginas(urlReg),cargarPaginas(urlVar)]);
+    var desde=fechaHace30Dias();
+    function urlItems(k){
+      var base=urlLista(DB.listIds[k])+'/items?$expand=fields&$top=999';
+      var tsCol=(DB.cols[k]||{})[normCol('TimestampEvento')];
+      if(!tsCol) return {con:base,sin:base};
+      var filtro=encodeURIComponent("fields/"+tsCol+" ge '"+desde+"'");
+      return {con:base+'&$filter='+filtro, sin:base};
+    }
+    function cargarK(k){
+      var u=urlItems(k);
+      return cargarPaginas(u.con).catch(function(e){
+        console.warn('[DASH] Filtro de fecha falló en '+k+', cargando sin filtro:',e.message);
+        return cargarPaginas(u.sin);
+      });
+    }
+    return Promise.all([cargarK('registros'),cargarK('varias')]);
   }).then(function(resultados){
     DB.registros=parsearRegistros(resultados[0]);
     DB.varias=parsearVarias(resultados[1]);
@@ -883,8 +921,9 @@ function cargarDatos(){
     console.log('[DASH] RF_Actividades_Varias encontrados =', DB.varias.length);
     if(DB.registros.length>0){
       var r0=DB.registros[0];
-      var rawTs=(resultados[0][0]&&resultados[0][0].fields)?resultados[0][0].fields.TimestampEvento:'N/A';
+      var rawTs=(resultados[0][0]&&resultados[0][0].fields)?fv('registros',resultados[0][0].fields,['TimestampEvento']):'N/A';
       var dRaw=new Date(rawTs);
+      if(isNaN(dRaw)) dRaw=new Date();
       console.log('[DASH-HORA] === DIAGNÓSTICO TIMESTAMP ===');
       console.log('[DASH-HORA] 1. RAW SharePoint:', rawTs);
       console.log('[DASH-HORA] 2. tipo:', typeof rawTs);
@@ -960,19 +999,21 @@ function parsearTs(raw){
 function parsearRegistros(items){
   return (items||[]).map(function(item){
     var f=item.fields||{};
-    var parsed=parsearTs(f.TimestampEvento||'');
+    var g=function(n){return fv('registros',f,n);};
+    var parsed=parsearTs(g(['TimestampEvento'])||'');
     var ts=parsed.ts, d=parsed.tsDate;
-    if(!ts||!f.Orden) return null;
+    var orden=g(['Orden']);
+    if(!ts||!orden) return null;
     return{
       id:item.id,
-      orden:(f.Orden||'').trim().toUpperCase(),
-      etapa:(f.Etapa||'').trim().toUpperCase(),
-      evento:(f.Evento||'').trim().toUpperCase(),
-      operador:(f.Operador||'').trim().toUpperCase(),
-      sesion:f['Sesi_x00f3_n']||f['Sesión']||f['Sesion']||'',
+      orden:(orden||'').toString().trim().toUpperCase(),
+      etapa:(g(['Etapa'])||'').toString().trim().toUpperCase(),
+      evento:(g(['Evento'])||'').toString().trim().toUpperCase(),
+      operador:(g(['Operador'])||'').toString().trim().toUpperCase(),
+      sesion:g(['Sesión','Sesion'])||'',
       ts:ts,
       tsDate:d,
-      durMin:parseFloat(f.DuracionMin)||0,
+      durMin:parseFloat(g(['DuracionMin','Duración Min']))||0,
       fecha:ts.substring(0,10),
       hora:d?d.getHours():-1,
     };
@@ -982,16 +1023,17 @@ function parsearRegistros(items){
 function parsearVarias(items){
   return (items||[]).map(function(item){
     var f=item.fields||{};
-    var parsed=parsearTs(f.TimestampEvento||'');
+    var g=function(n){return fv('varias',f,n);};
+    var parsed=parsearTs(g(['TimestampEvento'])||'');
     var ts=parsed.ts, d=parsed.tsDate;
     if(!ts) return null;
     return{
-      actividad:(f.Actividad||'').trim(),
-      evento:(f.Evento||'').trim(),
-      operador:(f.Operador||'').trim().toUpperCase(),
+      actividad:(g(['Actividad'])||'').toString().trim(),
+      evento:(g(['Evento'])||'').toString().trim(),
+      operador:(g(['Operador'])||'').toString().trim().toUpperCase(),
       ts:ts,
       tsDate:d,
-      durMin:parseFloat(f['Duraci_x00f3_nMin']||f['DuracionMin']||f['DuraciónMin'])||0,
+      durMin:parseFloat(g(['DuraciónMin','DuracionMin','Duración Min']))||0,
       fecha:ts.substring(0,10),
     };
   }).filter(Boolean);
