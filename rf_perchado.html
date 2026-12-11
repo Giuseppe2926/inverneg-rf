@@ -834,10 +834,10 @@ function cargarRecepcionesPedido(pedido){
         return todos2;
       });
     }
-    return pagFb(urlFb).catch(function(e2){console.error('[REC] Fallback error:',e2.message);return todos2;});
+    return pagFb(urlFb).catch(function(e2){console.error('[REC] Fallback error:',e2.message);throw e2;});
   });
 }
-function cargarMovimientosPedido(pedido){
+function cargarMovimientosPedido(pedido,force){
   if(!DB.listIds.movimientos){
     console.warn('[VISTA-OP] listIds.movimientos no disponible');
     return Promise.resolve([]);
@@ -845,7 +845,7 @@ function cargarMovimientosPedido(pedido){
 
   // Usar cache si es del mismo pedido y está fresco
   var ahora_ms=Date.now();
-  if(_cacheMov.pedido===normStr(pedido) && _cacheMov.data &&
+  if(!force && _cacheMov.pedido===normStr(pedido) && _cacheMov.data &&
      (ahora_ms-_cacheMov.ts) < TTL_MOV){
     console.log('[CACHE-MOV] Hit ('+Math.round((ahora_ms-_cacheMov.ts)/1000)+'s) → '+_cacheMov.data.length+' movimientos');
     return Promise.resolve(_cacheMov.data);
@@ -854,7 +854,7 @@ function cargarMovimientosPedido(pedido){
   // Filtrar en servidor por Pedido — evita traer toda la lista
   var filtro="fields/field_1 eq '"+pedido.replace(/'/g,"''")+"'";
   var preferMov={'Prefer':'HonorNonIndexedQueriesWarningMayFailRandomly'};
-  var url=urlLista(DB.listIds.movimientos)+'/items?$expand=fields($select=field_1,field_2,field_3,field_4,field_5,field_6,field_7,field_8,field_9,field_10,field_11,field_12,field_13,field_14,field_15)&$top=500&$filter='+encodeURIComponent(filtro);
+  var url=urlLista(DB.listIds.movimientos)+'/items?$expand=fields($select=Title,field_1,field_2,field_3,field_4,field_5,field_6,field_7,field_8,field_9,field_10,field_11,field_12,field_13,field_14,field_15)&$top=500&$filter='+encodeURIComponent(filtro);
   var todos=[];
   function aliasMov(f){
     f.Pedido=f.field_1||'';f.LPN=f.field_3||'';f.SKU=f.field_4||'';
@@ -888,7 +888,7 @@ function cargarMovimientosPedido(pedido){
     // Fallback sin filtro si OData falla
     console.warn('[MOV] Filtro OData falló, usando fallback:',e.message);
     var todos2=[];
-    var urlFb=urlLista(DB.listIds.movimientos)+'/items?$expand=fields($select=field_1,field_2,field_3,field_4,field_5,field_6,field_7,field_8,field_9,field_10,field_11,field_12,field_13,field_14,field_15)&$top=500';
+    var urlFb=urlLista(DB.listIds.movimientos)+'/items?$expand=fields($select=Title,field_1,field_2,field_3,field_4,field_5,field_6,field_7,field_8,field_9,field_10,field_11,field_12,field_13,field_14,field_15)&$top=500';
     function pagFb(u){
       return gGet(u,preferMov).then(function(d){
         (d.value||[]).forEach(function(i){
@@ -905,7 +905,7 @@ function cargarMovimientosPedido(pedido){
         return todos2;
       });
     }
-    return pagFb(urlFb).catch(function(e2){console.error('[MOV] Fallback error:',e2.message);return todos2;});
+    return pagFb(urlFb).catch(function(e2){console.error('[MOV] Fallback error:',e2.message);throw e2;});
   });
 }
 
@@ -1135,6 +1135,11 @@ function showMenuPrincipal(){
         '<div><div class="mode-title">Pedidos Totales</div>'+
         '<div class="mode-sub">Ver y administrar todos los pedidos, incluyendo finalizados</div></div>'+
       '</div>'+
+      '<div class="mode-card" style="border-left:3px solid var(--dan);opacity:.85" onclick="selAuditoria()">'+
+        '<div class="mode-icon">🔎</div>'+
+        '<div><div class="mode-title">Auditoría de pedido</div>'+
+        '<div class="mode-sub">Detectar sobre-perchado y movimientos duplicados</div></div>'+
+      '</div>'+
     '</div>'
   );
   // Buscador: oninput/onfocus están en el HTML para evitar problemas de timing.
@@ -1309,7 +1314,7 @@ function buscarSKU(){
     }).join(', ')||'ninguno');
     window._saldosCache=saldos;
     showListaLPNParaSKU(skuNorm,lpns);
-  });
+  }).catch(_errCarga);
 }
 
 function showListaLPNParaSKU(sku,lpns){
@@ -1418,7 +1423,7 @@ function buscarLPN(){
     }
     window._saldosCache=saldos;
     showListaSKUParaLPN(lpn,skus);
-  });
+  }).catch(_errCarga);
 }
 
 function showListaSKUParaLPN(lpn,skus){
@@ -1716,7 +1721,7 @@ function _confirmarFormMovimiento(sku,saldoDisp){
   if(!ubic){toast('Selecciona la ubicación destino');return;}
 
   render('<div class="loading"><div class="loading-icon">⏳</div><div>Validando saldo...</div></div>');
-  Promise.all([cargarRecepcionesPedido(S.pedido),cargarMovimientosPedido(S.pedido)]).then(function(res){
+  Promise.all([cargarRecepcionesPedido(S.pedido),cargarMovimientosPedido(S.pedido,true)]).then(function(res){
     var saldos=calcularSaldos(res[0],res[1]);
     // normLPN garantiza string para que la clave coincida con la del mapa de saldos
     var lpnNorm=normLPN(S.lpnActual).toUpperCase();
@@ -1905,18 +1910,206 @@ function ejecutarMovimiento(sku,cant,alm,ubic,obs){
   console.log('[POST-MOV] new Date().toISOString()='+_d.toISOString());
   console.log('[POST-MOV] FechaMovimiento enviado='+fields.FechaMovimiento);
   console.log('[POST-MOV] Body enviado a SP:',JSON.stringify(fields,null,2));
+  if(window._guardandoMov){toast('Guardando, espera...');return;}
+  window._guardandoMov=true;
+  var pedMov=S.pedido, lpnMov=S.lpnActual, titleMov=fields.Title;
   render('<div class="loading"><div class="loading-icon">⏳</div><div>Guardando movimiento...</div></div>');
-  gPost(urlLista(DB.listIds.movimientos)+'/items',{fields:fields}).then(function(){
-    console.log('[POST-MOV] Movimiento guardado OK');
-    showResultadoMovimiento(sku,cant,S.lpnActual);
+  gPost(urlLista(DB.listIds.movimientos)+'/items',{fields:fields}).then(function(r){
+    return _postVerificar(r&&r.id,pedMov,lpnMov,sku);
+  },function(e){
+    console.error('[POST-MOV] Error al guardar:',e.message);
+    // Con mala señal la respuesta pudo perderse aunque el registro sí se guardó: verificar antes de reintentar
+    return _buscarMovPorTitle(pedMov,titleMov).then(function(m){
+      if(m){
+        console.warn('[POST-MOV] El movimiento SI se guardó pese al error de red');
+        return _postVerificar(m._itemId,pedMov,lpnMov,sku);
+      }
+      throw e; // confirmado que NO se guardó: es seguro reintentar
+    },function(){
+      var err=new Error('NO_CONFIRMADO'); err.noConfirmado=true; throw err;
+    });
+  }).then(function(ok){
+    window._guardandoMov=false;
+    if(ok){ console.log('[POST-MOV] Movimiento guardado y verificado'); showResultadoMovimiento(sku,cant,lpnMov); }
   }).catch(function(e){
-    console.error('[POST-MOV] Error completo:',e.message);
-    toast('Error al guardar: '+e.message.slice(0,80));
+    window._guardandoMov=false;
+    if(e&&e.noConfirmado){
+      _invalidarCachePedido();
+      render('<div style="text-align:center;padding:24px 0">'+
+        '<div style="font-size:44px;margin-bottom:10px">⚠</div>'+
+        '<div style="font-size:16px;font-weight:700;color:var(--warn);margin-bottom:8px">No se pudo confirmar el guardado</div>'+
+        '<div style="font-size:12px;color:var(--mut);padding:0 12px;line-height:1.5">Sin señal. <b style="color:var(--txt)">NO repitas el perchado</b> todavía. '+
+        'Cuando vuelva la señal entra a Visualización y revisa si '+sku+' / LPN '+lpnMov+' ya aparece.</div>'+
+      '</div>'+
+      '<div class="btn-row" style="flex-direction:column"><button class="btn btn-perc" onclick="showMenuPrincipal()">⌂ Menú principal</button></div>');
+      return;
+    }
+    toast('Error al guardar: '+((e&&e.message)||'').slice(0,80));
     goBack();
   });
 }
 
 /* ── Pantalla 6: Resultado y opciones post-movimiento ────────── */
+/* ── Verificación post-guardado ─────────────────────────────────
+   Tras guardar un movimiento se relee SP (sin cache) y se comprueba, en orden de
+   creación (ID de SP), que el movimiento no exceda lo recibido para ese LPN|SKU.
+   Si excede (otro operador/equipo perchó lo mismo casi al mismo tiempo), este
+   movimiento se ANULA automáticamente. Devuelve true si todo OK, false si se anuló.
+   ─────────────────────────────────────────────────────────────── */
+function _errCarga(e){
+  window._guardandoMov=false;
+  console.error('[CARGA] Error:',e&&e.message);
+  render('<div class="empty-state"><div class="empty-icon">⚠</div>No se pudieron cargar los datos ('+
+    (((e&&e.message)||'sin detalle')+'').slice(0,60)+').<br>Revisa la señal e intenta de nuevo.</div>'+
+    '<button class="btn btn-sec" style="margin-top:12px" onclick="showMenuPrincipal()">⌂ Menú principal</button>');
+}
+function _buscarMovPorTitle(pedido,title){
+  return cargarMovimientosPedido(pedido,true).then(function(movs){
+    return movs.find(function(m){return m.Title===title;})||null;
+  });
+}
+function _postVerificar(itemId,pedido,lpn,sku){
+  var k=normLPN(lpn).toUpperCase()+'|'+String(sku).trim().toUpperCase();
+  function leer(intento){
+    return Promise.all([cargarRecepcionesPedido(pedido),cargarMovimientosPedido(pedido,true)]).then(function(res){
+      var existe=!itemId||res[1].some(function(m){return String(m._itemId)===String(itemId);});
+      if(!existe&&intento<1){
+        return new Promise(function(r){setTimeout(r,1200);}).then(function(){return leer(intento+1);});
+      }
+      return res;
+    });
+  }
+  return leer(0).then(function(res){
+    var movs=res[1];
+    var saldos=calcularSaldos(res[0],movs);
+    var s=saldos[k];
+    if(!s||!itemId) return true;
+    var vivos=movs.filter(function(m){
+      return normStr(m.TipoMovimiento||'')!=='ANULADO'&&
+        (normLPN(m.LPN).toUpperCase()+'|'+String(m.SKU||'').trim().toUpperCase())===k;
+    }).sort(function(a,b){return (Number(a._itemId)||1e12)-(Number(b._itemId)||1e12);});
+    var acum=0, excede=false;
+    for(var i=0;i<vivos.length;i++){
+      acum+=Number(vivos[i].Cantidad)||0;
+      if(String(vivos[i]._itemId)===String(itemId)){ excede=acum>s.recibido; break; }
+    }
+    if(!excede) return true;
+    console.warn('[VERIFICAR] EXCESO en '+k+' recibido='+s.recibido+' acumulado='+acum+' → anulando #'+itemId);
+    return gPatch(urlLista(DB.listIds.movimientos)+'/items/'+itemId+'/fields',{field_7:'ANULADO'}).then(function(){
+      _invalidarCachePedido();
+      render('<div style="text-align:center;padding:24px 0">'+
+        '<div style="font-size:44px;margin-bottom:10px">⚠</div>'+
+        '<div style="font-size:16px;font-weight:700;color:var(--warn);margin-bottom:8px">Saldo insuficiente</div>'+
+        '<div style="font-size:12px;color:var(--mut);padding:0 12px;line-height:1.5">Ese LPN/SKU ya fue movido por otro registro.<br>'+
+        'Este movimiento se <b style="color:var(--txt)">anuló automáticamente</b> y no cuenta.<br><br>'+lpn+' · '+sku+'</div>'+
+      '</div>'+
+      '<div class="btn-row" style="flex-direction:column"><button class="btn btn-perc" onclick="showMenuPrincipal()">⌂ Menú principal</button></div>');
+      return false;
+    }).catch(function(e){
+      console.error('[VERIFICAR] No se pudo anular el exceso:',e.message);
+      render('<div style="text-align:center;padding:24px 0">'+
+        '<div style="font-size:44px;margin-bottom:10px">🚨</div>'+
+        '<div style="font-size:16px;font-weight:700;color:var(--dan);margin-bottom:8px">Exceso detectado</div>'+
+        '<div style="font-size:12px;color:var(--mut);padding:0 12px;line-height:1.5">Se perchó más de lo recibido y no se pudo anular por falta de señal.<br>'+
+        'Avisa al supervisor: <b style="color:var(--txt)">'+lpn+' · '+sku+' · #'+itemId+'</b></div>'+
+      '</div>'+
+      '<div class="btn-row" style="flex-direction:column"><button class="btn btn-perc" onclick="showMenuPrincipal()">⌂ Menú principal</button></div>');
+      return false;
+    });
+  }).catch(function(e){
+    // No se pudo verificar (señal): el movimiento sí quedó guardado; forzar relectura en la próxima pantalla
+    console.warn('[VERIFICAR] No se pudo verificar:',e&&e.message);
+    _invalidarCachePedido();
+    return true;
+  });
+}
+
+/* ── Auditoría de pedido: detecta sobre-perchado y duplicados ──── */
+function selAuditoria(){
+  var pedido=getPedidoMenu();
+  if(!pedido){toast('Selecciona un pedido primero');return;}
+  S.pedido=pedido;
+  showAuditoria();
+}
+function _lineaMovAud(m){
+  var f=m.FechaMovimiento||m.Created||'';
+  var d=new Date(f), h='—';
+  if(f&&!isNaN(d)) h=pad(d.getDate())+'/'+pad(d.getMonth()+1)+' '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
+  return '<div style="font-size:10px;color:var(--mut);padding:2px 0">'+h+' · '+(m.Operador||'—')+' · '+(m.TipoMovimiento||'')+
+    ' · <b style="color:var(--txt)">'+(Number(m.Cantidad)||0)+'</b> → '+(m.AlmacenDestino||'—')+'/'+(m.UbicacionDestino||'—')+
+    ' · #'+(m._itemId||'?')+'</div>';
+}
+function showAuditoria(){
+  pushScreen('auditoria',showAuditoria);actualizarBack();
+  render('<div class="loading"><div class="loading-icon">⏳</div><div>Auditando pedido...</div></div>');
+  _invalidarCachePedido();
+  Promise.all([cargarRecepcionesPedido(S.pedido),cargarMovimientosPedido(S.pedido,true)]).then(function(res){
+    var recs=res[0], movs=res[1];
+    var K=function(l,sk){return normLPN(l).toUpperCase()+'|'+String(sk||'').trim().toUpperCase();};
+    var saldos=calcularSaldos(recs,movs);
+    var vivos=movs.filter(function(m){return normStr(m.TipoMovimiento||'')!=='ANULADO';});
+    var anul=movs.filter(function(m){return normStr(m.TipoMovimiento||'')==='ANULADO';});
+    var porKey={};
+    vivos.forEach(function(m){var k=K(m.LPN,m.SKU);(porKey[k]=porKey[k]||[]).push(m);});
+    var exceso=[], huerf=[], dups=[];
+    Object.keys(porKey).forEach(function(k){
+      if(!saldos[k]) huerf.push(k); else if(saldos[k].saldo<0) exceso.push(k);
+      var p=porKey[k].filter(function(m){return normStr(m.TipoMovimiento||'')==='PERCHADO';})
+        .sort(function(a,b){return new Date(a.FechaMovimiento||a.Created)-new Date(b.FechaMovimiento||b.Created);});
+      for(var i=1;i<p.length;i++){
+        var a=p[i-1], b=p[i];
+        var dt=Math.abs(new Date(b.FechaMovimiento||b.Created)-new Date(a.FechaMovimiento||a.Created))/60000;
+        if(Number(a.Cantidad)===Number(b.Cantidad)&&normStr(a.UbicacionDestino)===normStr(b.UbicacionDestino)&&dt<=5) dups.push([a,b,dt]);
+      }
+    });
+    var recibidoOK=0; recs.forEach(function(r){ if(normStr(r.Estado||'')!=='DAÑADO') recibidoOK+=Number(r.Cantidad)||0; });
+    var movido=0; vivos.forEach(function(m){ movido+=Number(m.Cantidad)||0; });
+    var ok=!exceso.length&&!huerf.length&&!dups.length;
+
+    var h='<div class="badge badge-perc">🔎 AUDITORÍA</div><div class="badge badge-pedido" style="margin-left:6px">'+S.pedido+'</div>'+
+      '<div class="saldo-panel" style="margin-top:10px">'+
+        '<div class="saldo-row"><span class="saldo-row-lbl">Recibido OK</span><span class="saldo-row-val">'+recibidoOK.toLocaleString()+'</span></div>'+
+        '<div class="saldo-row"><span class="saldo-row-lbl">Movido (sin anulados)</span><span class="saldo-row-val">'+movido.toLocaleString()+'</span></div>'+
+        '<div class="saldo-row"><span class="saldo-row-lbl">Diferencia</span><span class="saldo-row-val" style="color:'+(movido>recibidoOK?'var(--dan)':'var(--ok)')+'">'+(movido-recibidoOK).toLocaleString()+'</span></div>'+
+        '<div class="saldo-row"><span class="saldo-row-lbl">Registros anulados</span><span class="saldo-row-val">'+anul.length+'</span></div>'+
+      '</div>';
+    if(ok) h+='<div class="empty-state"><div class="empty-icon">✓</div>Sin sobre-perchado ni duplicados sospechosos</div>';
+
+    if(exceso.length){
+      h+='<div style="font-size:11px;font-weight:700;color:var(--dan);margin:12px 0 6px">SOBRE-PERCHADO ('+exceso.length+' LPN|SKU con más movido que recibido)</div>';
+      exceso.forEach(function(k){
+        var s=saldos[k];
+        h+='<div style="background:var(--sur2);border:1px solid var(--dan);border-radius:8px;padding:8px 10px;margin-bottom:6px">'+
+          '<div style="font-size:12px;font-weight:700;color:var(--acc)">'+s.lpn+' · '+s.sku+'</div>'+
+          '<div style="font-size:11px;color:var(--dan);margin-bottom:4px">recibido '+s.recibido+' · movido '+s.movido+' · exceso '+(-s.saldo)+'</div>'+
+          porKey[k].slice().sort(function(a,b){return (Number(a._itemId)||0)-(Number(b._itemId)||0);}).map(_lineaMovAud).join('')+
+        '</div>';
+      });
+    }
+    if(dups.length){
+      h+='<div style="font-size:11px;font-weight:700;color:var(--warn);margin:12px 0 6px">POSIBLES DUPLICADOS ('+dups.length+': mismo LPN/SKU/cant/ubicación a ≤5 min)</div>';
+      dups.forEach(function(d){
+        h+='<div style="background:var(--sur2);border:1px solid var(--warn);border-radius:8px;padding:8px 10px;margin-bottom:6px">'+
+          '<div style="font-size:12px;font-weight:700;color:var(--acc)">'+d[0].LPN+' · '+d[0].SKU+'</div>'+
+          '<div style="font-size:10px;color:var(--warn);margin-bottom:2px">separados '+Math.round(d[2]*10)/10+' min</div>'+
+          _lineaMovAud(d[0])+_lineaMovAud(d[1])+'</div>';
+      });
+    }
+    if(huerf.length){
+      h+='<div style="font-size:11px;font-weight:700;color:var(--warn);margin:12px 0 6px">MOVIMIENTOS SIN RECEPCIÓN ('+huerf.length+': LPN|SKU que no existe en recepciones)</div>';
+      huerf.forEach(function(k){ h+='<div style="background:var(--sur2);border:1px solid var(--bor);border-radius:8px;padding:8px 10px;margin-bottom:6px"><div style="font-size:12px;font-weight:700">'+k.replace('|',' · ')+'</div>'+porKey[k].map(_lineaMovAud).join('')+'</div>'; });
+    }
+    if(anul.length){
+      h+='<div style="font-size:11px;font-weight:700;color:var(--mut);margin:12px 0 6px">ANULADOS ('+anul.length+')</div>'+
+        anul.sort(function(a,b){return (Number(a._itemId)||0)-(Number(b._itemId)||0);}).map(function(m){
+          return '<div style="font-size:11px;font-weight:700;color:var(--acc)">'+(m.LPN||'')+' · '+(m.SKU||'')+'</div>'+_lineaMovAud(m);
+        }).join('');
+    }
+    h+='<button class="btn btn-sec" style="margin-top:14px" onclick="showMenuPrincipal()">⌂ Menú principal</button>';
+    render(h);
+  }).catch(_errCarga);
+}
+
 function showResultadoMovimiento(sku,cant,lpn){
   // Flujo LPN: refrescar automáticamente sin parar en pantalla de confirmación
   if(S.subModo==='lpn'){
@@ -2099,7 +2292,7 @@ function showSeparacion(){
       return;
     }
     _renderDestinosSep(destinos,porDestSku,saldoXsku);
-  });
+  }).catch(_errCarga);
 }
 
 function _renderDestinosSep(destinos,porDestSku,saldoXsku){
@@ -2362,10 +2555,14 @@ function _ejecutarSepConLPN(sku,cantReq,destino,lpnOrigen){
     field_14: t.ts, // FechaMovimiento (DateTime ISO8601) — toISOString() ya incluye Z
   };
   console.log('[SEP-LPN] LPN='+lpnOrigen+' SKU='+sku+' Cant='+cantReq+' Dest='+destino);
+  if(window._guardandoMov){toast('Guardando, espera...');return;}
+  window._guardandoMov=true;
   render('<div class="loading"><div class="loading-icon">⏳</div><div>Registrando separación...</div></div>');
-  gPost(urlLista(DB.listIds.movimientos)+'/items',{fields:fields}).then(function(){
-    // FIX SKUs-PERSIST: inyectar en cache local para que showSeparacion() lo vea de inmediato
-    _inyectarMovLocal(lpnOrigen, sku, cantReq, destino);
+  gPost(urlLista(DB.listIds.movimientos)+'/items',{fields:fields}).then(function(r){
+    return _postVerificar(r&&r.id,S.pedido,lpnOrigen,sku);
+  }).then(function(ok){
+    window._guardandoMov=false;
+    if(!ok) return;
     render(
       '<div style="text-align:center;padding:24px 0">'+
         '<div style="font-size:48px;margin-bottom:12px">✓</div>'+
@@ -2380,6 +2577,7 @@ function _ejecutarSepConLPN(sku,cantReq,destino,lpnOrigen){
       '</div>'
     );
   }).catch(function(e){
+    window._guardandoMov=false;
     console.error('[SEP-LPN] Error:',e.message);
     toast('Error: '+e.message.slice(0,60));
     goBack();
@@ -3001,7 +3199,7 @@ function _cargarResumen(pedido){
   Promise.all([cargarRecepcionesPedido(pedido),cargarMovimientosPedido(pedido)]).then(function(res){
     var r=calcularResumenPerchado(res[0],res[1]);
     _renderResumen(pedido,r);
-  });
+  }).catch(_errCarga);
 }
 
 function _renderResumen(pedido,r){
@@ -3517,6 +3715,8 @@ function anularPerchado(itemId, lpnSku, pedido){
 
 // Exports para HTML onclick
 window.goBack=goBack;
+window.selAuditoria=selAuditoria;
+window.showAuditoria=showAuditoria;
 window.showPedidosTotales=showPedidosTotales;
 window.seleccionarModo=seleccionarModo;
 window.showSubModoPerchado=showSubModoPerchado;
