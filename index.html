@@ -913,7 +913,7 @@ function escribirEnExcel(fila) {
     field_10: fila.Novedades     || '',
   };
   console.log('[POST] RF_Registros_Despacho — campos:', JSON.stringify(fields));
-  graphPost(url, { fields:fields })
+  _conReintento(function(){ return graphPost(url, { fields:fields }); })
     .then(function(){ console.log('[OK] RF_Registros_Despacho guardado'); })
     .catch(function(e){ console.error('[ERROR] RF_Registros_Despacho:', e.message); toast('Error al guardar registro','err',4000); });
 }
@@ -969,6 +969,14 @@ function avForzarCierreEnSP(spItemId) {
   return graphPatch(urlLista(listId)+'/items/'+spItemId, { fields: fields });
 }
 
+// Reintenta hasta 3 veces con espera creciente (mala señal en Zebra)
+function _conReintento(fn, n) {
+  n = n||0;
+  return fn().catch(function(e) {
+    if (n>=2) throw e;
+    return new Promise(function(r){ setTimeout(r, 1200*(n+1)); }).then(function(){ return _conReintento(fn, n+1); });
+  });
+}
 // Actualizar estado de orden en RF_Estado_OT
 // Si la orden existe la actualiza (PATCH), si no existe la crea (POST)
 function actualizarEstadoOrden(ordenId, etapa, nuevoEstado) {
@@ -987,9 +995,9 @@ function actualizarEstadoOrden(ordenId, etapa, nuevoEstado) {
     // Item existe en SP — actualizar
     var url = urlLista(listId)+'/items/'+o._spItemId;
     console.log('[PATCH] RF_Estado_OT id:', o._spItemId, '— campos:', JSON.stringify(fields));
-    graphPatch(url, { fields:fields })
+    _conReintento(function(){ return graphPatch(url, { fields:fields }); })
       .then(function(){ console.log('[OK] RF_Estado_OT actualizado:', ordenId, etapa, nuevoEstado); })
-      .catch(function(e){ console.error('[ERROR] RF_Estado_OT PATCH:', e.message); });
+      .catch(function(e){ console.error('[ERROR] RF_Estado_OT PATCH:', e.message); toast('⚠ Estado de la orden no se guardó. Avisa al supervisor.','err',6000); });
   } else {
     // Item no existe — crear
     fields['field_1'] = ordenId;
@@ -998,13 +1006,13 @@ function actualizarEstadoOrden(ordenId, etapa, nuevoEstado) {
       if (!fields[c]) fields[c]='';
     });
     console.log('[POST] RF_Estado_OT nueva orden:', ordenId, '— campos:', JSON.stringify(fields));
-    graphPost(urlLista(listId)+'/items', { fields:fields })
+    _conReintento(function(){ return graphPost(urlLista(listId)+'/items', { fields:fields }); })
       .then(function(result){
         console.log('[OK] RF_Estado_OT creado:', ordenId);
         if (!DB.ordenes[ordenId]) DB.ordenes[ordenId]={};
         DB.ordenes[ordenId]._spItemId = result.id;
       })
-      .catch(function(e){ console.error('[ERROR] RF_Estado_OT POST:', e.message); });
+      .catch(function(e){ console.error('[ERROR] RF_Estado_OT POST:', e.message); toast('⚠ Estado de la orden no se guardó. Avisa al supervisor.','err',6000); });
   }
 }
 
@@ -1155,22 +1163,86 @@ function aplicarEstadoDesdeItem(item, ordenId) {
   });
 }
 
+function _normOrd(v){ return (v||'').toString().trim().toUpperCase(); }
+
+// Nivel 2: escaneo del lado cliente de los ultimos items de RF_Estado_OT (no depende de $filter)
+function _buscarEstadoEscaneo(ordenId) {
+  var listId = DB.listIds['estado'];
+  var url = urlLista(listId)+'/items?$orderby=ID%20desc&$expand=fields($select=field_1,field_2,field_3,field_4,field_5)&$top=999';
+  var paginas = 0, hallado = null;
+  function pag(u) {
+    return graphGet(u).then(function(d) {
+      paginas++;
+      (d.value||[]).forEach(function(it){
+        if (!hallado && it.fields && _normOrd(it.fields.field_1)===ordenId) hallado = it;
+      });
+      if (!hallado && paginas<3 && d['@odata.nextLink']) return pag(d['@odata.nextLink']);
+    });
+  }
+  return pag(url).then(function(){ return hallado; });
+}
+
+// Nivel 3: reconstruir estado desde RF_Registros_Despacho (fuente de verdad de eventos)
+function _reconstruirDesdeRegistros(ordenId) {
+  var listId = DB.listIds['registros'];
+  if (!listId) return Promise.resolve(false);
+  var url = urlLista(listId)+'/items?$orderby=ID%20desc&$expand=fields($select=field_1,field_2,field_3,field_4,field_5,field_8)&$top=999';
+  var paginas = 0, evs = [];
+  function pag(u) {
+    return graphGet(u).then(function(d) {
+      paginas++;
+      (d.value||[]).forEach(function(it){
+        var f = it.fields||{};
+        if (_normOrd(f.field_1)===ordenId) evs.push(f);
+      });
+      if (paginas<4 && d['@odata.nextLink']) return pag(d['@odata.nextLink']);
+    });
+  }
+  return pag(url).then(function() {
+    if (!evs.length) return false;
+    evs.reverse(); // cronologico
+    var o = DB.ordenes[ordenId] = DB.ordenes[ordenId] || {};
+    var pad2 = function(n){ return String(n).padStart(2,'0'); };
+    evs.forEach(function(f) {
+      var et = _normOrd(f.field_2), ev = _normOrd(f.field_3), op = (f.field_4||'').toString().trim();
+      if (ETAPAS.indexOf(et)<0 || !op) return;
+      var d = f.field_5 ? new Date(f.field_5) : new Date();
+      var fecha = d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate());
+      var hora = pad2(d.getHours())+':'+pad2(d.getMinutes());
+      var marca = { hora:hora, ts:fecha+' '+hora+':'+pad2(d.getSeconds()), fecha:fecha };
+      if (!o[et]) o[et] = { totalPersonas:1, personas:{} };
+      var tot = Number(f.field_8)||1;
+      if (tot > o[et].totalPersonas) o[et].totalPersonas = tot;
+      if (!o[et].personas[op]) o[et].personas[op] = {};
+      if (ev==='INICIO') o[et].personas[op].inicio = marca;
+      else if (ev==='FIN') o[et].personas[op].fin = marca;
+    });
+    console.warn('[Estado] reconstruido desde Registros para', ordenId, '(', evs.length, 'eventos )');
+    return true;
+  });
+}
+
 function refrescarEstadoOrden(ordenId) {
   var listId = DB.listIds['estado'];
   if (!listId) return Promise.resolve();
+  ordenId = _normOrd(ordenId);
   var filtro = "fields/field_1 eq '" + ordenId.replace(/'/g, "''") + "'";
   var url = urlLista(listId)+'/items?$filter='+encodeURIComponent(filtro)+
             '&$expand=fields($select=field_1,field_2,field_3,field_4,field_5)&$top=1';
   var prefer = { 'Prefer': 'HonorNonIndexedQueriesWarningMayFailRandomly' };
-  return graphGet(url, prefer).then(function(data) {
-    if (!data.value || data.value.length === 0) {
-      console.log('refrescarEstadoOrden: orden nueva sin estado en SP:', ordenId);
-      return;
-    }
-    aplicarEstadoDesdeItem(data.value[0], ordenId);
-    console.log('Estado refrescado desde SP para orden:', ordenId);
+  return graphGet(url, prefer).catch(function(e){
+    console.warn('[Estado] $filter fallo:', e.message); return { value: [] };
+  }).then(function(data) {
+    if (data.value && data.value.length) { aplicarEstadoDesdeItem(data.value[0], ordenId); return; }
+    // $filter vacio: puede ser falso negativo -> escaneo cliente
+    return _buscarEstadoEscaneo(ordenId).then(function(item) {
+      if (item) { console.warn('[Estado] hallado por escaneo (el $filter fallo):', ordenId); aplicarEstadoDesdeItem(item, ordenId); return; }
+      // Sin estado en Estado_OT: revisar si ya hay eventos en Registros
+      return _reconstruirDesdeRegistros(ordenId);
+    });
   }).catch(function(e) {
     console.warn('refrescarEstadoOrden error (no critico):', e.message);
+    toast('No se pudo verificar el estado de la orden. Revisa la señal.', 'warn', 4000);
   });
 }
 
