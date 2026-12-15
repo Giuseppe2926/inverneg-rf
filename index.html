@@ -420,15 +420,30 @@
 // ============================================================
 // 1. UTILIDADES PURAS
 // ============================================================
-function generarSesionAV(operador, listId, callback) {
-  // Genera ID tipo AV-20261020-143052-CORDERO
-  // Usa timestamp local — no consulta SP (Graph $filter en listas no es confiable)
-  var d = new Date();
-  var pad = function(n){ return String(n).padStart(2,'0'); };
-  var hoy  = d.getFullYear()+pad(d.getMonth()+1)+pad(d.getDate());
-  var hora = pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds());
-  var opSlug = operador.split(' ')[0].toUpperCase();
-  callback('AV-'+hoy+'-'+hora+'-'+opSlug);
+// ---- Sesion de Actividad Varia: SES-AAAAMMDD-<iniciales><secuencial 3 dig> ----
+// Ej: SES-20261215-GJ001. Iniciales = inicial del nombre + inicial del apellido
+// (la lista de operadores viene como "APELLIDO NOMBRE"). El secuencial es por dia+iniciales.
+var RE_SES_AV = /^SES-(\d{8})-([A-Z]{2})(\d{3})$/;
+function fechaCompacta(d) {
+  var p = function(n){ return String(n).padStart(2,'0'); };
+  return d.getFullYear()+p(d.getMonth()+1)+p(d.getDate());
+}
+function inicialesOperador(op) {
+  var t = (op||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase()
+            .replace(/[^A-Z ]/g,'').trim().split(/\s+/).filter(Boolean);
+  if (!t.length) return 'XX';
+  if (t.length === 1) return t[0].charAt(0)+'X';
+  return t[t.length-1].charAt(0)+t[0].charAt(0);
+}
+function isoLocal(d) {
+  var p = function(n){ return String(n).padStart(2,'0'); };
+  var off = -d.getTimezoneOffset(), a = Math.abs(off);
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+
+         (off>=0?'+':'-')+p(Math.floor(a/60))+':'+p(a%60);
+}
+var HORA_CORTE_AV = 23; // las sesiones abiertas se cierran automaticamente a las 23:00 de su dia
+function armarSesionAV(op, seq, d) {
+  return 'SES-'+fechaCompacta(d)+'-'+inicialesOperador(op)+String(seq).padStart(3,'0');
 }
 
 function generarSesion() {
@@ -926,47 +941,119 @@ function escribirEnExcel(fila) {
 // Nunca quedan registros huérfanos porque no hay dos filas que emparejar.
 // ============================================================
 
-// Crea el ítem inicial en SP. Devuelve Promise<spItemId>
-function avCrearEnSP(op, actividad, sesionAV, t) {
+// ============================================================
+// MODELO: una sesion = dos filas con la MISMA Sesion (indexada)
+//   fila 1: Evento='Iniciada'   (hora de inicio, duracion 0)
+//   fila 2: Evento='Finalizada' (hora de cierre, duracion en min)
+// Una sesion esta abierta si tiene 'Iniciada' y ninguna 'Finalizada'.
+// El cierre es idempotente: repetirlo no cambia el resultado.
+// ============================================================
+function _avTs(f) { var d = f.field_5 ? new Date(f.field_5) : null; return (d && !isNaN(d)) ? d : null; }
+function _avTsLocal(d) {
+  var p = function(n){ return String(n).padStart(2,'0'); };
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+
+// Lee las sesiones de los ultimos 7 dias (filtro sobre Sesion, columna indexada).
+// Ademas CIERRA AUTOMATICAMENTE las sesiones abiertas cuya hora de corte (23:00 de su dia) ya paso.
+// Devuelve { abierta, siguiente, sesiones }:
+//   abierta   = sesion abierta mas reciente del operador (o null)
+//   siguiente = proximo secuencial de hoy para las iniciales del operador
+//   sesiones  = mapa sesion -> { cerrada:bool }
+function avBuscarSesiones(op) {
   var listId = DB.listIds['varias'];
   if (!listId) return Promise.reject(new Error('Lista RF_Actividades_Varias no encontrada'));
-  var fields = {
-    field_1: actividad,
-    field_2: 'Iniciada',
-    field_3: op,
-    field_4: sesionAV,
-    field_5: t.iso || t.ts.replace(' ','T')+'Z',
-    field_6: 0,
-  };
-  console.log('[AV POST] fields:', JSON.stringify(fields));
-  return graphPost(urlLista(listId)+'/items', { fields: fields })
-    .then(function(res){
-      console.log('[AV POST OK] id:', res && res.id);
-      return res.id;
+  var desdeD = new Date(); desdeD.setDate(desdeD.getDate()-7);
+  var filtro = "fields/field_4 ge 'SES-"+fechaCompacta(desdeD)+"'";
+  var url = urlLista(listId)+'/items?$filter='+encodeURIComponent(filtro)+
+            '&$expand=fields($select=field_1,field_2,field_3,field_4,field_5,field_6)&$top=999';
+  var prefer = { 'Prefer': 'HonorNonIndexedQueriesWarningMayFailRandomly' };
+  var items = [];
+  function pag(u) {
+    return graphGet(u, prefer).then(function(d) {
+      items = items.concat(d.value || []);
+      if (d['@odata.nextLink'] && items.length < 4000) return pag(d['@odata.nextLink']);
     });
+  }
+  return pag(url).then(function() {
+    var hoy = fechaCompacta(new Date()), ini = inicialesOperador(op), maxSeq = 0;
+    var sesiones = {};
+    items.forEach(function(it) {
+      var f = it.fields || {}, ses = (f.field_4 || '').toString().trim();
+      var m = RE_SES_AV.exec(ses);
+      if (!m) return;
+      if (m[1] === hoy && m[2] === ini) maxSeq = Math.max(maxSeq, parseInt(m[3], 10));
+      var ev = (f.field_2 || '').toString().trim();
+      var S = sesiones[ses] || (sesiones[ses] = { sesion: ses, cerrada: false, inicio: null });
+      if (ev === 'Finalizada' || ev === 'FIN') S.cerrada = true;
+      else if (ev === 'Iniciada' || ev === 'INICIO') {
+        if ((f.field_3 || '').toString().trim() === op) { S.inicio = { id: it.id, f: f }; }
+      }
+    });
+    // Cierre automatico: sesion abierta y ya paso las 23:00 de su dia
+    var pend = [], ahoraD = new Date();
+    Object.keys(sesiones).forEach(function(k) {
+      var S = sesiones[k];
+      if (S.cerrada || !S.inicio) return;
+      var m = RE_SES_AV.exec(k);
+      var corte = new Date(parseInt(m[1].slice(0,4),10), parseInt(m[1].slice(4,6),10)-1, parseInt(m[1].slice(6,8),10), HORA_CORTE_AV, 0, 0);
+      if (ahoraD < corte) return;
+      var ini = _avTs(S.inicio.f) || corte;
+      var fin = ini > corte ? ini : corte;
+      var dur = Math.max(0, Math.round((fin - ini) / 60000));
+      S.cerrada = true; // para que no cuente como abierta
+      console.warn('[ActVaria] cierre automatico 23:00:', k);
+      pend.push(
+        avCerrarEnSP(k, S.inicio.f.field_1 || '', S.inicio.f.field_3 || '', dur, { iso: isoLocal(fin) }, 'CIERRE AUTOMATICO')
+          .catch(function(e){ console.warn('[ActVaria] cierre automatico fallo (se reintenta luego):', k, e.message); })
+      );
+    });
+    var abierta = null, mejor = 0;
+    Object.keys(sesiones).forEach(function(k) {
+      var S = sesiones[k];
+      if (S.cerrada || !S.inicio) return;
+      var d = _avTs(S.inicio.f);
+      if (!d) return;
+      if (Date.now() - d.getTime() > 24*60*60*1000) return; // huerfana >24h: se ignora
+      if (d.getTime() > mejor) {
+        mejor = d.getTime();
+        var tsLocal = _avTsLocal(d);
+        abierta = {
+          spItemId: S.inicio.id,
+          lbl:      S.inicio.f.field_1 || '?',
+          inicio:   tsLocal.substring(11,16),
+          ts:       tsLocal,
+          sesionAV: S.sesion,
+          id:       'act_sp_'+(S.inicio.f.field_1||'x').replace(/\s+/g,'_').toLowerCase(),
+          icon:     '⚡',
+        };
+      }
+    });
+    var resultado = { abierta: abierta, siguiente: maxSeq + 1, sesiones: sesiones };
+    return Promise.all(pend).then(function(){ return resultado; });
+  });
 }
 
-// Actualiza el ítem existente al cerrar. Devuelve Promise
-function avCerrarEnSP(spItemId, actividad, durMin, tFin) {
+function _avPost(fields) {
   var listId = DB.listIds['varias'];
   if (!listId) return Promise.reject(new Error('Lista RF_Actividades_Varias no encontrada'));
-  var fields = {
-    field_2: 'Finalizada',
-    field_5: tFin.iso || tFin.ts.replace(' ','T')+'Z',
-    field_6: durMin,
-  };
-  console.log('[AV PATCH] item:', spItemId, 'fields:', JSON.stringify(fields));
-  return graphPatch(urlLista(listId)+'/items/'+spItemId, { fields: fields })
-    .then(function(){ console.log('[AV PATCH OK] item:', spItemId); });
+  console.log('[AV POST] fields:', JSON.stringify(fields));
+  return graphPost(urlLista(listId)+'/items', { fields: fields });
 }
 
-// Fuerza cierre de una actividad abierta (sesionAV conocida, spItemId conocido)
-// sin calcular duración real — útil para limpiar desde el app
-function avForzarCierreEnSP(spItemId) {
-  var listId = DB.listIds['varias'];
-  if (!listId) return Promise.reject(new Error('Lista RF_Actividades_Varias no encontrada'));
-  var fields = { field_2: 'Finalizada', field_6: 0 };
-  return graphPatch(urlLista(listId)+'/items/'+spItemId, { fields: fields });
+// Fila de inicio. Sin reintento automatico (si la respuesta se pierde, la
+// siguiente consulta encuentra la sesion abierta y la recupera).
+function avCrearEnSP(op, actividad, sesionAV, t) {
+  return _avPost({ field_1: actividad, field_2: 'Iniciada', field_3: op,
+                   field_4: sesionAV, field_5: t.iso, field_6: 0 });
+}
+
+// Fila de cierre (misma Sesion). Idempotente -> se puede reintentar.
+function avCerrarEnSP(sesionAV, actividad, op, durMin, tFin, forzado) {
+  var fields = { field_1: actividad, field_2: 'Finalizada', field_3: op,
+                 field_4: sesionAV, field_5: tFin.iso, field_6: durMin };
+  if (forzado) fields.Title = (typeof forzado === 'string') ? forzado : 'CIERRE FORZADO';
+  return _conReintento(function(){ return _avPost(fields); });
 }
 
 // Reintenta hasta 3 veces con espera creciente (mala señal en Zebra)
@@ -1179,14 +1266,19 @@ function _buscarEstadoEscaneo(ordenId) {
       if (!hallado && paginas<3 && d['@odata.nextLink']) return pag(d['@odata.nextLink']);
     });
   }
-  return pag(url).then(function(){ return hallado; });
+  return pag(url).then(function(){ return hallado; }).catch(function(e){
+    console.warn('[Estado] escaneo Estado_OT fallo:', e.message); return null;
+  });
 }
 
 // Nivel 3: reconstruir estado desde RF_Registros_Despacho (fuente de verdad de eventos)
 function _reconstruirDesdeRegistros(ordenId) {
   var listId = DB.listIds['registros'];
   if (!listId) return Promise.resolve(false);
-  var url = urlLista(listId)+'/items?$orderby=ID%20desc&$expand=fields($select=field_1,field_2,field_3,field_4,field_5,field_8)&$top=999';
+  var sel = '$expand=fields($select=field_1,field_2,field_3,field_4,field_5,field_8)';
+  var filtro = "fields/field_1 eq '" + ordenId.replace(/'/g, "''") + "'";
+  var urlFiltro = urlLista(listId)+'/items?$filter='+encodeURIComponent(filtro)+'&'+sel+'&$top=999';
+  var urlEscaneo = urlLista(listId)+'/items?$orderby=ID%20desc&'+sel+'&$top=999';
   var paginas = 0, evs = [];
   function pag(u) {
     return graphGet(u).then(function(d) {
@@ -1198,7 +1290,16 @@ function _reconstruirDesdeRegistros(ordenId) {
       if (paginas<4 && d['@odata.nextLink']) return pag(d['@odata.nextLink']);
     });
   }
-  return pag(url).then(function() {
+  var preferIdx = { 'Prefer': 'HonorNonIndexedQueriesWarningMayFailRandomly' };
+  // 1) $filter (Orden indexada en Registros)  2) escaneo de los ultimos items
+  return graphGet(urlFiltro, preferIdx).then(function(d) {
+    (d.value||[]).forEach(function(it){ var f=it.fields||{}; if (_normOrd(f.field_1)===ordenId) evs.push(f); });
+  }).catch(function(e){
+    console.warn('[Estado] Registros $filter fallo:', e.message);
+  }).then(function(){
+    if (evs.length) return;
+    return pag(urlEscaneo).catch(function(e){ console.warn('[Estado] Registros escaneo fallo:', e.message); });
+  }).then(function() {
     if (!evs.length) return false;
     evs.reverse(); // cronologico
     var o = DB.ordenes[ordenId] = DB.ordenes[ordenId] || {};
@@ -1541,99 +1642,19 @@ function ejecutarAccion() {
 // Carga solo los últimos 200 ítems del operador (ordenados por ID desc) —
 // suficiente para encontrar la apertura más reciente sin paginar toda la lista.
 function refrescarActividadVaria() {
-  var listId = DB.listIds['varias'];
   var op = estado.operadorActual;
-  if (!listId || !op) return Promise.resolve();
-
-  // Modelo de registro único: un ítem por sesión.
-  //   Evento='Iniciada'  → actividad abierta
-  //   Evento='Finalizada' → actividad cerrada
-  // Buscamos el ítem más reciente del operador que tenga Evento='Iniciada'.
-  // No existe lógica de pares INICIO/FIN — una fila, un estado.
-  // $filter directo en SP para traer solo los ítems del operador, ordenados más recientes primero.
-  var url = urlLista(listId)+
-    '/items?$orderby=ID%20desc'+
-    '&$expand=fields($select=field_1,field_2,field_3,field_4,field_5)'+
-    '&$top=50';
-
-  var itemActivo = null;
-  var revisados  = 0;
-
-  function cargarPagina(u) {
-    return graphGet(u).then(function(data) {
-      var items = data.value || [];
-      for (var i = 0; i < items.length; i++) {
-        var item = items[i];
-        var f    = item.fields || {};
-        // Solo registros de este operador
-        if (f.field_3 !== op) continue;
-        revisados++;
-        var ev = (f.field_2 || '').trim();
-        if (ev === 'Iniciada' || ev === 'INICIO') {
-          // Este ítem está abierto — es el más reciente porque venimos desc por ID
-          var tsRaw   = f.field_5 || '';
-          var tsLocal = '';
-          if (tsRaw) {
-            var d2  = new Date(tsRaw);
-            // Ignorar registros con más de 24 horas — huérfanos del modelo anterior
-            // o actividades que quedaron sin cerrar entre turnos
-            if ((Date.now() - d2.getTime()) > 24 * 60 * 60 * 1000) {
-              console.log('[ActVaria] ignorando registro >24h:', item.id, tsRaw);
-              continue;
-            }
-            var pad = function(n){ return String(n).padStart(2,'0'); };
-            tsLocal = d2.getFullYear()+'-'+pad(d2.getMonth()+1)+'-'+pad(d2.getDate())+
-                      ' '+pad(d2.getHours())+':'+pad(d2.getMinutes())+':'+pad(d2.getSeconds());
-          } else {
-            // Sin timestamp → registro viejo sin fecha, ignorar
-            console.log('[ActVaria] ignorando registro sin timestamp:', item.id);
-            continue;
-          }
-          itemActivo = {
-            spItemId: item.id,
-            lbl:      f.field_1 || '?',
-            inicio:   tsLocal ? tsLocal.substring(11,16) : '--',
-            ts:       tsLocal,
-            sesionAV: (f['field_4'] || '').trim(),
-            id:       'act_sp_'+(f.field_1||'x').replace(/\s+/g,'_').toLowerCase(),
-            icon:     '⚡',
-          };
-          return; // encontrado, cortar
-        }
-        if (ev === 'Finalizada' || ev === 'FIN') {
-          // El más reciente ya está cerrado → no hay actividad abierta
-          return; // cortar
-        }
-        // Si revisamos 20 registros del operador sin encontrar nada → sin actividad
-        if (revisados >= 20) return;
-      }
-      // Paginar solo si no encontramos nada todavía y hay más páginas
-      if (!itemActivo && data['@odata.nextLink']) return cargarPagina(data['@odata.nextLink']);
-    });
-  }
-
-  return cargarPagina(url).then(function() {
-    console.log('[ActVaria]', op, '→', itemActivo
-      ? ('activa: '+itemActivo.lbl+' spItem:'+itemActivo.spItemId+' ses:'+itemActivo.sesionAV)
-      : 'sin actividad abierta (revisados: '+revisados+')');
-    if (itemActivo) {
-      // SP confirma actividad abierta → actualizar sessionStorage con datos frescos de SP
-      activasVarias.set(op, itemActivo);
-    } else {
-      // SP dice "nada abierto" — pero solo borrar sessionStorage si el registro local
-      // tiene MÁS de 5 minutos (evita borrar por latencia de indexación de SP).
-      // Si es reciente (<5 min), SP puede no haber indexado aún el ítem que acabamos de crear.
-      var local = activasVarias.load(op);
-      if (local) {
-        var tsLocal = local.ts; // formato 'YYYY-MM-DD HH:MM:SS'
-        var diffMs = tsLocal ? (Date.now() - new Date(tsLocal.replace(' ','T')).getTime()) : Infinity;
-        if (diffMs > 5 * 60 * 1000) {
-          console.log('[ActVaria] SP no encontró actividad y local tiene '+Math.round(diffMs/60000)+'min → borrar');
-          activasVarias.del(op);
-        } else {
-          console.log('[ActVaria] SP no encontró actividad pero local es reciente ('+Math.round(diffMs/1000)+'s) → mantener sessionStorage');
-        }
-      }
+  if (!DB.listIds['varias'] || !op) return Promise.resolve();
+  return avBuscarSesiones(op).then(function(r) {
+    console.log('[ActVaria]', op, '→', r.abierta
+      ? ('abierta: '+r.abierta.lbl+' ses:'+r.abierta.sesionAV) : 'sin actividad abierta');
+    if (r.abierta) { activasVarias.set(op, r.abierta); return; }
+    var local = activasVarias.load(op);
+    if (!local) return;
+    var visible = local.sesionAV && r.sesiones[local.sesionAV];
+    if (visible && visible.cerrada) { activasVarias.del(op); return; }   // cerrada en SP
+    if (!visible) {                                                      // aun no visible en SP
+      var diffMs = local.ts ? (Date.now() - new Date(local.ts.replace(' ','T')).getTime()) : Infinity;
+      if (diffMs > 5*60*1000) activasVarias.del(op);
     }
   }).catch(function(e){ console.warn('[ActVaria] refrescar error:', e.message); });
 }
@@ -1646,11 +1667,7 @@ function abrirActVarias() {
 
   // 1. Revisar sessionStorage primero — si hay actividad en curso, ir directo.
   //    Esto evita el parpadeo de grilla cuando el operador vuelve al menú y regresa.
-  var activaLocal = activasVarias.load(op);
-  if (activaLocal) {
-    mostrarVariaActiva();
-    return;
-  }
+  // (SP es la fuente de verdad: siempre se consulta; si no hay señal, se usa lo local)
 
   // 2. No hay nada local → consultar SP como fuente de verdad
   grid.innerHTML = '<div style="padding:20px;text-align:center;font-size:13px;color:var(--sub)">⏳ Verificando...</div>';
@@ -1703,6 +1720,8 @@ function abrirActVarias() {
 function selActVaria(av,estaActiva) {
   variaSeleccionada=av;
   if (estaActiva){ mostrarVariaActiva(); return; }
+  var bIni = document.querySelector('#s-varias-confirmar .btn-teal');
+  if (bIni) { bIni.disabled = false; bIni.textContent = '▶ Iniciar Actividad'; }
   document.getElementById('vc-icon').textContent=av.icon||'⚡';
   document.getElementById('vc-act').textContent =av.lbl;
   document.getElementById('vc-op').textContent  =estado.operadorActual;
@@ -1711,32 +1730,36 @@ function selActVaria(av,estaActiva) {
 }
 function iniciarActividadVaria() {
   var op = estado.operadorActual, av = variaSeleccionada;
-  if (activasVarias.load(op)) {
-    toast('Ya tienes una actividad activa: '+activasVarias.load(op).lbl, 'warn', 3000);
-    mostrarVariaActiva();
-    return;
-  }
+  if (window._avBusy) return;
+  window._avBusy = true;
   var btnIni = document.querySelector('#s-varias-confirmar .btn-teal');
   if (btnIni) { btnIni.disabled = true; btnIni.textContent = '⏳ Guardando...'; }
 
-  var t = ahora();
-  generarSesionAV(op, null, function(sesionAV) {
-    avCrearEnSP(op, av.lbl, sesionAV, t)
-      .then(function(spItemId) {
-        activasVarias.set(op, {
-          id: av.id, lbl: av.lbl, icon: av.icon||'⚡',
-          inicio: t.hora, ts: t.ts, sesionAV: sesionAV,
-          spItemId: spItemId,
-        });
-        toast(av.lbl+' iniciada ✓', 'ok');
-        mostrarVariaActiva();
-      })
-      .catch(function(e) {
-        console.error('[AV] iniciar falló:', e.message);
-        toast('❌ No se pudo iniciar: '+e.message, 'err', 7000);
-        if (btnIni) { btnIni.disabled = false; btnIni.textContent = '▶ Iniciar Actividad'; }
+  // 1) consultar SP: ¿ya hay una abierta? ¿cual es el proximo secuencial?
+  avBuscarSesiones(op).then(function(r) {
+    if (r.abierta) {
+      activasVarias.set(op, r.abierta);
+      toast('Ya tienes una actividad activa: '+r.abierta.lbl, 'warn', 3500);
+      mostrarVariaActiva();
+      return;
+    }
+    // 2) crear la fila de inicio con la sesion SES-AAAAMMDD-XX###
+    var t = ahora();
+    var sesionAV = armarSesionAV(op, r.siguiente, t.raw);
+    return avCrearEnSP(op, av.lbl, sesionAV, t).then(function(res) {
+      activasVarias.set(op, {
+        id: av.id, lbl: av.lbl, icon: av.icon||'⚡',
+        inicio: t.hora, ts: t.ts, sesionAV: sesionAV,
+        spItemId: res && res.id,
       });
-  });
+      toast(av.lbl+' iniciada · '+sesionAV, 'ok', 3000);
+      mostrarVariaActiva();
+    });
+  }).catch(function(e) {
+    console.error('[AV] iniciar falló:', e.message);
+    toast('❌ No se pudo iniciar: '+e.message, 'err', 7000);
+    if (btnIni) { btnIni.disabled = false; btnIni.textContent = '▶ Iniciar Actividad'; }
+  }).then(function(){ window._avBusy = false; });
 }
 
 function mostrarVariaActiva() {
@@ -1744,7 +1767,7 @@ function mostrarVariaActiva() {
   if (!activa) { mostrar('s-varias'); return; }
   document.getElementById('va-act-lbl').textContent    = activa.lbl;
   document.getElementById('va-op-val').textContent     = op;
-  document.getElementById('va-inicio-sub').textContent = 'Inicio: '+activa.inicio;
+  document.getElementById('va-inicio-sub').textContent = 'Inicio: '+activa.inicio+(activa.sesionAV?' · '+activa.sesionAV:'');
   document.getElementById('va-op').textContent         = op;
   document.getElementById('va-act').textContent        = activa.lbl;
   document.getElementById('va-inicio').textContent     = activa.inicio;
@@ -1758,6 +1781,9 @@ function mostrarVariaActiva() {
 function finActividadVaria() {
   var op = estado.operadorActual, activa = activasVarias.load(op);
   if (!activa) return;
+  if (window._avBusy) return;
+  if (!activa.sesionAV) { toast('Sesión desconocida — usa "Forzar cierre"', 'err', 5000); return; }
+  window._avBusy = true;
   var btnFin = document.getElementById('btn-va-fin');
   if (btnFin) { btnFin.disabled = true; btnFin.textContent = '⏳ Guardando...'; }
 
@@ -1766,16 +1792,9 @@ function finActividadVaria() {
     ? Math.max(0, Math.round((new Date(t.ts.replace(' ','T')) - new Date(activa.ts.replace(' ','T'))) / 60000))
     : 0;
 
-  var spItemId = activa.spItemId || null;
-
-  var cerrar = spItemId
-    ? avCerrarEnSP(spItemId, activa.lbl, dur, t)
-    : Promise.reject(new Error('spItemId desconocido — recarga la app e intenta de nuevo'));
-
-  activasVarias.del(op); // limpiar memoria + sessionStorage antes de la llamada
-
-  cerrar
+  avCerrarEnSP(activa.sesionAV, activa.lbl, op, dur, t, false)
     .then(function() {
+      activasVarias.del(op);   // solo se limpia cuando SP confirmo el cierre
       document.getElementById('va-fin').textContent       = t.hora;
       document.getElementById('va-fin-row').style.display = 'flex';
       if (btnFin) btnFin.style.display = 'none';
@@ -1784,26 +1803,27 @@ function finActividadVaria() {
     })
     .catch(function(e) {
       console.error('[AV] cerrar falló:', e.message);
-      // Devolver al estado activo para que pueda reintentar
-      activasVarias.set(op, activa); // restaurar en memoria + sessionStorage
-      toast('❌ Error al finalizar: '+e.message, 'err', 7000);
+      toast('❌ No se guardó el cierre: '+e.message+' — reintenta', 'err', 7000);
       if (btnFin) { btnFin.disabled = false; btnFin.style.display = 'block'; btnFin.textContent = '■ Finalizar Actividad'; }
-    });
+    })
+    .then(function(){ window._avBusy = false; });
 }
 
-// Forzar cierre desde la pantalla de actividad activa (botón de rescate)
+// Forzar cierre (rescate): cierra la sesion con duracion 0 y la marca en Title
 function forzarCierreVaria() {
   var op = estado.operadorActual, activa = activasVarias.load(op);
   if (!activa) { mostrar('s-tipo'); return; }
-  if (!activa.spItemId) {
-    toast('Sin ID de registro — limpiando sesión local', 'warn', 4000);
+  if (!activa.sesionAV) {
+    toast('Sin sesión — limpiando datos locales', 'warn', 4000);
     activasVarias.del(op);
     mostrar('s-tipo');
     return;
   }
+  if (window._avBusy) return;
+  window._avBusy = true;
   var btnFin = document.getElementById('btn-va-fin');
-  if (btnFin) { btnFin.disabled = true; }
-  avForzarCierreEnSP(activa.spItemId)
+  if (btnFin) btnFin.disabled = true;
+  avCerrarEnSP(activa.sesionAV, activa.lbl, op, 0, ahora(), true)
     .then(function() {
       activasVarias.del(op);
       toast('Actividad cerrada ✓', 'ok');
@@ -1812,7 +1832,8 @@ function forzarCierreVaria() {
     .catch(function(e) {
       toast('❌ Error: '+e.message, 'err', 6000);
       if (btnFin) btnFin.disabled = false;
-    });
+    })
+    .then(function(){ window._avBusy = false; });
 }
 
 // ============================================================
