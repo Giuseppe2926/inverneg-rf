@@ -3332,6 +3332,38 @@ function showVistaOperativa(){
   _renderVisualizacion(S.pedido);
 }
 
+/* ── Filtros del historial en Visualización ─────────────────────
+   Solo muestra/oculta filas ya cargadas: no consulta SharePoint. */
+function _attrVis(v){
+  return String(v==null?'':v).toLowerCase().replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function _filtrarVis(){
+  var g=function(id){var el=document.getElementById(id);return el?(el.value||'').trim().toLowerCase():'';};
+  var q={sku:g('vis-f-sku'),lpn:g('vis-f-lpn'),ubic:g('vis-f-ubic')};
+  window._visFiltro=q;
+  var rows=document.querySelectorAll('#vis-tabla .vis-row');
+  var vis=0,tot=0;
+  for(var i=0;i<rows.length;i++){
+    var r=rows[i];
+    var ok=(!q.sku||(r.getAttribute('data-sku')||'').indexOf(q.sku)>=0)&&
+           (!q.lpn||(r.getAttribute('data-lpn')||'').indexOf(q.lpn)>=0)&&
+           (!q.ubic||(r.getAttribute('data-ubic')||'').indexOf(q.ubic)>=0);
+    r.style.display=ok?'grid':'none';
+    if(ok){ vis++; if(r.getAttribute('data-anul')!=='1') tot+=Number(r.getAttribute('data-cant'))||0; }
+  }
+  var info=document.getElementById('vis-f-info');
+  if(info){
+    var filtrando=!!(q.sku||q.lpn||q.ubic);
+    info.textContent=(filtrando?'Mostrando ':'Total: ')+vis+' de '+rows.length+' movimientos · '+
+      tot.toLocaleString()+' un (sin anulados)';
+    info.style.color=(filtrando&&vis===0)?'var(--warn)':'var(--mut)';
+  }
+}
+function _limpiarFiltrosVis(){
+  ['vis-f-sku','vis-f-lpn','vis-f-ubic'].forEach(function(id){var el=document.getElementById(id);if(el) el.value='';});
+  _filtrarVis();
+}
+
 function _renderVisualizacion(pedido){
   render('<div class="loading"><div class="loading-icon">⏳</div><div>Cargando movimientos...</div></div>');
   // Siempre carga fresca en visualización para garantizar que _itemId esté disponible
@@ -3391,8 +3423,16 @@ function _renderVisualizacion(pedido){
     if(!movs.length){
       h+='<div class="empty-state"><div class="empty-icon">📋</div>Sin movimientos registrados</div>';
     } else {
+      // Filtros del historial (SKU / LPN / Ubicación)
+      h+='<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px">'+
+        '<input class="inp" id="vis-f-sku" type="text" placeholder="🔍 SKU" autocomplete="off" autocorrect="off" spellcheck="false" style="font-size:13px;padding:8px 10px" oninput="_filtrarVis()">'+
+        '<input class="inp" id="vis-f-lpn" type="text" placeholder="🔍 LPN" autocomplete="off" autocorrect="off" spellcheck="false" style="font-size:13px;padding:8px 10px" oninput="_filtrarVis()">'+
+        '<input class="inp" id="vis-f-ubic" type="text" placeholder="🔍 Ubicación (ej: N209-03)" autocomplete="off" autocorrect="off" spellcheck="false" style="font-size:13px;padding:8px 10px" oninput="_filtrarVis()">'+
+        '<button class="btn btn-sec" style="margin-top:0;padding:8px 10px;font-size:12px" onclick="_limpiarFiltrosVis()">✕ Limpiar filtros</button>'+
+      '</div>'+
+      '<div id="vis-f-info" style="font-size:11px;color:var(--mut);margin-bottom:6px"></div>';
       // Encabezado tabla
-      h+='<div style="background:var(--sur);border:1px solid var(--bor);border-radius:8px;overflow:hidden">'+
+      h+='<div id="vis-tabla" style="background:var(--sur);border:1px solid var(--bor);border-radius:8px;overflow:hidden">'+
         '<div style="display:grid;grid-template-columns:52px 1fr 1fr 56px 1fr 60px;'+
           'gap:0;padding:6px 10px;background:var(--sur2);'+
           'font-size:9px;font-weight:700;color:var(--mut);letter-spacing:.04em">'+
@@ -3434,7 +3474,10 @@ function _renderVisualizacion(pedido){
             'title="Anular este perchado">🚫 Anular</button>'
           : (esAnulado?'<span style="font-size:9px;color:var(--mut)">ANULADO</span>':'');
 
-        h+='<div style="display:grid;grid-template-columns:52px 1fr 1fr 56px 1fr 60px;'+
+        h+='<div class="vis-row" data-sku="'+_attrVis(mov.SKU)+'" data-lpn="'+_attrVis(mov.LPN)+
+          '" data-ubic="'+_attrVis((mov.AlmacenDestino||'')+' '+(mov.UbicacionDestino||''))+
+          '" data-cant="'+(Number(mov.Cantidad)||0)+'" data-anul="'+(esAnulado?'1':'0')+'" '+
+          'style="display:grid;grid-template-columns:52px 1fr 1fr 56px 1fr 60px;'+
           'gap:0;padding:7px 10px;border-top:1px solid var(--bor);font-size:11px;'+bg+'">'+
           '<div style="color:var(--mut)">'+
             '<div>'+horaStr+'</div>'+
@@ -3460,31 +3503,6 @@ function _renderVisualizacion(pedido){
       h+='</div>';
     }
 
-    // ── Totales por destino ────────────────────────────────────
-    if(resumen.detalle&&resumen.detalle.length){
-      h+='<div style="font-size:11px;font-weight:700;color:var(--mut);letter-spacing:.05em;'+
-        'margin:12px 0 6px">TOTALES POR DESTINO</div>';
-      var tipoCols2={PERCHADO:'var(--ok)',IMPO:'var(--acc)',SEP:'var(--sep)',
-        DANA:'var(--dan)',OBSE:'var(--warn)',PEND:'var(--warn)'};
-      resumen.detalle.forEach(function(d){
-        var col2=tipoCols2[d.tipo]||'var(--txt)';
-        var pct=resumen.recibidoOK>0?Math.round(d.cantidad/resumen.recibidoOK*100):0;
-        h+='<div style="display:flex;align-items:center;gap:10px;padding:7px 0;'+
-          'border-bottom:1px solid var(--bor);font-size:12px">'+
-          '<div style="width:8px;height:8px;border-radius:50%;background:'+col2+';flex-shrink:0"></div>'+
-          '<div style="flex:1">'+
-            '<div style="font-weight:700">'+d.almacen+'</div>'+
-            '<div style="font-size:10px;color:var(--mut)">'+d.ubicacion+
-              ' · <span style="color:'+col2+'">'+d.tipo+'</span></div>'+
-          '</div>'+
-          '<div style="text-align:right">'+
-            '<div style="font-weight:700">'+Number(d.cantidad).toLocaleString()+' un</div>'+
-            '<div style="font-size:10px;color:var(--mut)">'+pct+'%</div>'+
-          '</div>'+
-        '</div>';
-      });
-    }
-
     h+='<div style="margin-top:16px;display:flex;gap:8px">'+
       '<button class="btn btn-sec" style="flex:1" onclick="S.pedido=\'\';showVistaOperativa()">'+
         '🔄 Otro pedido</button>'+
@@ -3492,6 +3510,14 @@ function _renderVisualizacion(pedido){
     '</div>';
 
     render(h);
+    // Restaurar filtros si es el mismo pedido (ej. tras anular); si no, partir limpio
+    var fv=window._visFiltro;
+    if(fv&&window._visFiltroPedido===pedido){
+      var e1=document.getElementById('vis-f-sku'),e2=document.getElementById('vis-f-lpn'),e3=document.getElementById('vis-f-ubic');
+      if(e1) e1.value=fv.sku||''; if(e2) e2.value=fv.lpn||''; if(e3) e3.value=fv.ubic||'';
+    } else { window._visFiltro=null; }
+    window._visFiltroPedido=pedido;
+    _filtrarVis();
   }).catch(function(e){
     console.error('[VIS] Error:',e.message);
     render('<div class="empty-state"><div class="empty-icon">⚠</div>Error cargando datos: '+e.message+'</div>');
@@ -3717,6 +3743,8 @@ function anularPerchado(itemId, lpnSku, pedido){
 window.goBack=goBack;
 window.selAuditoria=selAuditoria;
 window.showAuditoria=showAuditoria;
+window._filtrarVis=_filtrarVis;
+window._limpiarFiltrosVis=_limpiarFiltrosVis;
 window.showPedidosTotales=showPedidosTotales;
 window.seleccionarModo=seleccionarModo;
 window.showSubModoPerchado=showSubModoPerchado;
